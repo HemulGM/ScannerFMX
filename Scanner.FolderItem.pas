@@ -50,8 +50,15 @@ end;
 
 procedure TFrameFolderItem.BindNode(Node: TDiskNode; Fraction: Double; Color: TAlphaColor);
 begin
-  PreserveUserText(LabelTitle);
-  SpeedButtonFolderItem.TagObject := Node;
+  if GetNode <> Node then
+  begin
+    PreserveUserText(LabelTitle);
+    SpeedButtonFolderItem.TagObject := Node;
+    if Node.IsFolder then
+      PathItemIcon.Data.Assign(PathFolderIconTemplate.Data)
+    else
+      PathItemIcon.Data.Assign(PathFileIconTemplate.Data);
+  end;
   LabelTitle.Text := DiskNodeTitle(Node);
   LabelSize.Text := FormatDiskBytes(Node.Size);
   LabelPercent.Text := FormatFloat('0.#', Fraction * 100) + '%';
@@ -59,10 +66,6 @@ begin
     SpeedButtonFolderItem.Hint := LabelTitle.Text + ' · ' + LabelSize.Text
   else
     SpeedButtonFolderItem.Hint := Node.Path;
-  if Node.IsFolder then
-    PathItemIcon.Data.Assign(PathFolderIconTemplate.Data)
-  else
-    PathItemIcon.Data.Assign(PathFileIconTemplate.Data);
   RectangleUsageFill.TagFloat := EnsureRange(Fraction, 0.0, 1.0);
   SetCategoryColor(Color);
   RectangleUsageTrackResize(nil);

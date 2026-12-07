@@ -241,15 +241,10 @@ begin
 end;
 
 function DiskFolderCount(Node: TDiskNode): UInt64;
-var
-  Child: TDiskNode;
 begin
   Result := 0;
-  if (Node = nil) or (Node.Children = nil) then
-    Exit;
-  for Child in Node.Children do
-    if Child.IsFolder then
-      Inc(Result, 1 + DiskFolderCount(Child));
+  if Node <> nil then
+    Result := Node.Folders;
 end;
 
 end.

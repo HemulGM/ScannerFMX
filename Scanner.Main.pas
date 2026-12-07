@@ -21,6 +21,31 @@ type
     Overview: Boolean;
   end;
 
+  IDropFolderLookup = interface
+    procedure Resolve(const Paths: TArray<string>);
+    procedure Cancel;
+    function TryGetFolder(out Folder: string): Boolean;
+  end;
+
+  TRecycleFolderState = record
+    Path: string;
+    Missing: Boolean;
+    Names: TArray<string>;
+  end;
+
+  TFileRemovalResult = record
+    Path, ErrorText: string;
+    Status: Integer;
+    Aborted: Boolean;
+    Spaces: TArray<TVolumeSpace>;
+    RecycleFolders: TArray<TRecycleFolderState>;
+  end;
+
+  IFileRemoval = interface
+    procedure Execute(const Path: string; Recycle: Boolean; const Drives, RecyclePaths: TArray<string>);
+    function TryGetResult(out Removal: TFileRemovalResult): Boolean;
+  end;
+
   TFormMain = class(TForm)
     RectangleFooterBackground: TRectangle;
     RectangleFooterSeparator: TRectangle;
@@ -187,6 +212,9 @@ type
   private
     FRoot, FFocus, FHover, FContext: TDiskNode;
     FWorker: TScanThread;
+    FDropFolderLookup: IDropFolderLookup;
+    FFileRemoval: IFileRemoval;
+    FRemovalQuestion: string;
     FRetiredWorkers: TObjectList<TScanThread>;
     FHistory: TList<TViewState>;
     FViewData: TDiskViewModel;
@@ -220,10 +248,11 @@ type
     function ViewFraction(Node: TDiskNode): Double;
     procedure ApplyTheme(Dark: Boolean);
     procedure ApplyThemeTo(ObjectRoot: TFmxObject);
-    procedure UpdateDashboard;
+    procedure UpdateDashboard(AfterRemoval: Boolean);
     procedure ReleaseChildCapture(Container: TFmxObject);
+    procedure ReleaseFolderRow(Item: TFmxObject);
     procedure ClearFolderRows;
-    procedure BuildFolderRows;
+    procedure BuildFolderRows(ReuseRows: Boolean = False);
     procedure UpdateSelection(Node: TDiskNode);
     procedure PopupNode(Node: TDiskNode; const ScreenPoint: TPointF);
     function NodeColor(Node: TDiskNode; Depth: Integer = 1): TAlphaColor;
@@ -236,18 +265,25 @@ type
     procedure ReapWorkers;
     procedure UpdateScanStatus;
     procedure ShowNode(Node: TDiskNode);
-    procedure UpdateButtons;
+    procedure UpdateButtons(AfterRemoval: Boolean = False);
     procedure BuildDriveButtons;
+    function FindDriveButton(const Path: string): TFrameDriveButton;
     procedure BuildChartViewButtons;
     procedure UpdateChartViewButtons;
     procedure SpeedButtonDriveClick(Sender: TObject);
     procedure SpeedButtonDriveMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
     procedure ScanSummary;
     procedure Rescan(Node: TDiskNode);
-    function FindPath(Node: TDiskNode; const Path: string): TDiskNode;
+    function FindPath(Node: TDiskNode; const Path: string; IncludeFiles: Boolean = False): TDiskNode;
     procedure ChooseFolder;
+    procedure CancelDropFolderLookup;
+    procedure PollDropFolderLookup;
     procedure SaveLog;
     procedure RemoveNode(Node: TDiskNode; Recycle: Boolean);
+    procedure EmptyRecycleBin;
+    function TrackedRecycleFolders: TArray<string>;
+    procedure PollFileRemoval;
+    procedure ApplyFileRemoval(const Removal: TFileRemovalResult);
   public
     procedure SetChartView(const ID: string);
     procedure SetLanguage(const Language: string);
@@ -266,10 +302,30 @@ var
 implementation
 
 uses
-  System.IOUtils, Winapi.Windows, Winapi.ShellAPI, Winapi.Dwmapi,
-  FMX.Platform.Win, Scanner.Dialog;
+  System.IOUtils, System.SyncObjs, System.Generics.Defaults, Winapi.Windows, Winapi.ShellAPI,
+  Winapi.Dwmapi, Winapi.ActiveX, FMX.Platform.Win, Scanner.Dialog;
 
 {$R *.fmx}
+
+type
+  TDropFolderLookup = class(TInterfacedObject, IDropFolderLookup)
+  private
+    FFolder: string;
+    FCanceled, FFinished: Integer;
+  public
+    procedure Resolve(const Paths: TArray<string>);
+    procedure Cancel;
+    function TryGetFolder(out Folder: string): Boolean;
+  end;
+
+  TFileRemoval = class(TInterfacedObject, IFileRemoval)
+  private
+    FResult: TFileRemovalResult;
+    FFinished: Integer;
+  public
+    procedure Execute(const Path: string; Recycle: Boolean; const Drives, RecyclePaths: TArray<string>);
+    function TryGetResult(out Removal: TFileRemovalResult): Boolean;
+  end;
 
 function TFormMain.ViewFraction(Node: TDiskNode): Double;
 begin
@@ -349,6 +405,7 @@ end;
 
 procedure TFormMain.CancelScan;
 begin
+  CancelDropFolderLookup;
   if FWorker <> nil then
   begin
     FWorker.RequestCancel;
@@ -427,7 +484,7 @@ begin
   // Do not overlap a new allocation pass with cancellation/cleanup of the old
   // pass. The timer starts this suspended worker when retired readers are gone.
   ReapWorkers;
-  if FRetiredWorkers.Count = 0 then
+  if (FRetiredWorkers.Count = 0) and (FFileRemoval = nil) then
     FWorker.Start;
   TimerPoll.Enabled := True;
   UpdateButtons;
@@ -453,9 +510,11 @@ begin
   end;
 end;
 
-function TFormMain.FindPath(Node: TDiskNode; const Path: string): TDiskNode;
+function TFormMain.FindPath(Node: TDiskNode; const Path: string; IncludeFiles: Boolean): TDiskNode;
 var
   C: TDiskNode;
+  Name: string;
+  MatchFiles: Boolean;
 begin
   Result := nil;
   if Node = nil then
@@ -464,11 +523,20 @@ begin
     Exit(Node);
   if Node.Children = nil then
     Exit;
+  MatchFiles := IncludeFiles and ((Node.Path = '') or
+    SameText(ExcludeTrailingPathDelimiter(Node.Path), ExcludeTrailingPathDelimiter(ExtractFileDir(Path))));
+  if MatchFiles then
+    Name := ExtractFileName(Path);
   for C in Node.Children do
-    if C.IsFolder and ((C.Path = '') or Path.StartsWith(IncludeTrailingPathDelimiter(C.Path), True) or
-      SameText(ExcludeTrailingPathDelimiter(C.Path), ExcludeTrailingPathDelimiter(Path))) then
+    if not C.IsFolder then
     begin
-      Result := FindPath(C, Path);
+      if MatchFiles and SameText(C.Name, Name) and SameText(C.Path, Path) then
+        Exit(C);
+    end
+    else if (C.Path = '') or Path.StartsWith(IncludeTrailingPathDelimiter(C.Path), True) or
+      SameText(ExcludeTrailingPathDelimiter(C.Path), ExcludeTrailingPathDelimiter(Path)) then
+    begin
+      Result := FindPath(C, Path, IncludeFiles);
       if Result <> nil then
         Exit
     end;
@@ -489,11 +557,14 @@ var
   View: TViewState;
 begin
   ReapWorkers;
+  if FRetiredWorkers.Count = 0 then
+    PollFileRemoval;
+  PollDropFolderLookup;
   if FWorker = nil then
     Exit;
   if not FWorker.StartRequested then
   begin
-    if FRetiredWorkers.Count = 0 then
+    if (FRetiredWorkers.Count = 0) and (FFileRemoval = nil) then
       FWorker.Start;
     Exit;
   end;
@@ -701,7 +772,7 @@ begin
   LabelFilesSummary.Text := FileCountText(Visited);
 end;
 
-procedure TFormMain.UpdateButtons;
+procedure TFormMain.UpdateButtons(AfterRemoval: Boolean);
 var
   ActivePath, Drive: string;
   Item: TFmxObject;
@@ -733,7 +804,19 @@ begin
     PathScanIcon.Data.Assign(PathScanIconTemplate.Data);
     LabelScanText.Text := Translate('Scan');
   end;
-  UpdateDashboard;
+  UpdateDashboard(AfterRemoval);
+end;
+
+function TFormMain.FindDriveButton(const Path: string): TFrameDriveButton;
+var
+  Item: TFmxObject;
+begin
+  Result := nil;
+  if Path = '' then
+    Exit;
+  for Item in VertScrollBoxDrives.Content.Children do
+    if (Item is TFrameDriveButton) and SameText(TFrameDriveButton(Item).SpeedButtonDrive.TagString, Path) then
+      Exit(TFrameDriveButton(Item));
 end;
 
 procedure TFormMain.BuildDriveButtons;
@@ -917,36 +1000,13 @@ procedure TFormMain.ExecuteUICommand(Sender: TObject);
 var
   View: TViewState;
   Op: Integer;
-  Status: HRESULT;
-  SavedFocus: string;
-  SavedOverview: Boolean;
 begin
   Op := TFmxObject(Sender).Tag;
   case Op of
     1:
       OpenTarget('control.exe', 'appwiz.cpl');
     2:
-      if ShowScannerDialog(Self, Translate('Empty Recycle Bin'), Translate('Permanently empty the Recycle Bin?'), sdkConfirmation) = mrYes then
-      begin
-        Status := SHEmptyRecycleBin(FormToHWND(Self), nil, SHERB_NOCONFIRMATION or SHERB_NOPROGRESSUI);
-        if Succeeded(Status) then
-        begin
-          if FRootIsSummary then
-          begin
-            SavedFocus := '';
-            if FFocus <> nil then
-              SavedFocus := FFocus.Path;
-            SavedOverview := FVolumeOverview;
-            ScanSummary;
-            FPendingPath := SavedFocus;
-            FPendingOverview := SavedOverview;
-          end
-          else
-            Rescan(FFocus);
-        end
-        else if (Status <> HRESULT($800704C7)) and (Status <> E_ABORT) then
-          FileActionError(Translate('Empty Recycle Bin'), '', SysErrorMessage(Status and $FFFF) + ' (0x' + IntToHex(Cardinal(Status), 8) + ')');
-      end;
+      EmptyRecycleBin;
     3:
       if (FFocus <> nil) and (FFocus.ParentFolder <> nil) then
         FocusNode(FFocus.ParentFolder, True, FFocus.ParentFolder.IsVolume and not RootNeedsZoom(FFocus.ParentFolder));
@@ -993,37 +1053,251 @@ begin
   end;
 end;
 
-procedure TFormMain.RemoveNode(Node: TDiskNode; Recycle: Boolean);
+function ReadRecycleFolder(const Path: string; out State: TRecycleFolderState): Boolean;
+var
+  Search: THandle;
+  Data: TWin32FindData;
+  ExtendedPath, Name: string;
+  Names: TList<string>;
+  ScanError: DWORD;
+begin
+  State := Default(TRecycleFolderState);
+  State.Path := Path;
+  ExtendedPath := LongPath(Path);
+  Search := FindFirstFileEx(PChar(IncludeTrailingPathDelimiter(ExtendedPath) + '*'),
+    FindExInfoBasic, @Data, FindExSearchNameMatch, nil, 0);
+  if Search = INVALID_HANDLE_VALUE then
+  begin
+    ScanError := GetLastError;
+    if not (ScanError in [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]) then
+      Exit(False);
+    if GetFileAttributes(PChar(ExtendedPath)) = INVALID_FILE_ATTRIBUTES then
+    begin
+      State.Missing := GetLastError in [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND];
+      Exit(State.Missing);
+    end;
+    Exit(ScanError = ERROR_FILE_NOT_FOUND);
+  end;
+  Names := nil;
+  try
+    Names := TList<string>.Create;
+    repeat
+      Name := Data.cFileName;
+      if (Name <> '.') and (Name <> '..') then
+        Names.Add(Name);
+    until not FindNextFile(Search, Data);
+    Result := GetLastError = ERROR_NO_MORE_FILES;
+    if Result then
+    begin
+      Names.Sort(TStringComparer.Ordinal);
+      State.Names := Names.ToArray;
+    end;
+  finally
+    Winapi.Windows.FindClose(Search);
+    Names.Free;
+  end;
+end;
+
+procedure TFileRemoval.Execute(const Path: string; Recycle: Boolean;
+  const Drives, RecyclePaths: TArray<string>);
 var
   Operation: TSHFileOpStruct;
-  FromPath, Question, ParentPath, Details: string;
-  Status: Integer;
+  FromPath, Drive, Folder: string;
+  AvailableBytes, TotalBytes, FreeBytes: UInt64;
+  InitResult: HRESULT;
+  Space: TVolumeSpace;
+  FolderState: TRecycleFolderState;
+
+  procedure ReadSpace(const RootPath: string);
+  begin
+    if GetDiskFreeSpaceEx(PChar(RootPath), AvailableBytes, TotalBytes, @FreeBytes) then
+    begin
+      Space.Path := RootPath;
+      Space.Capacity := TotalBytes;
+      Space.FreeSpace := FreeBytes;
+      FResult.Spaces := FResult.Spaces + [Space];
+    end;
+  end;
+
 begin
-  if (Node = nil) or (Node.Path = '') or Node.IsVolume then
+  FResult.Path := Path;
+  try
+    try
+      InitResult := OleInitialize(nil);
+      if Failed(InitResult) then
+      begin
+        FResult.Status := InitResult;
+        Exit;
+      end;
+      try
+        if Path = '' then
+          FResult.Status := SHEmptyRecycleBin(0, nil, SHERB_NOCONFIRMATION or SHERB_NOPROGRESSUI)
+        else
+        begin
+          FromPath := Path + #0 + #0;
+          Operation := Default(TSHFileOpStruct);
+          Operation.wFunc := FO_DELETE;
+          Operation.pFrom := PChar(FromPath);
+          Operation.fFlags := FOF_NOCONFIRMATION or FOF_NOERRORUI;
+          if Recycle then
+            Operation.fFlags := Operation.fFlags or FOF_ALLOWUNDO;
+          FResult.Status := SHFileOperation(Operation);
+          FResult.Aborted := Operation.fAnyOperationsAborted;
+        end;
+      finally
+        OleUninitialize;
+      end;
+      if Path = '' then
+      begin
+        // The shell can empty some volumes before reporting a failure.
+        for Drive in Drives do
+          if GetDriveType(PChar(Drive)) in [DRIVE_FIXED, DRIVE_REMOVABLE, DRIVE_RAMDISK] then
+            ReadSpace(Drive);
+        for Folder in RecyclePaths do
+          if ReadRecycleFolder(Folder, FolderState) then
+            FResult.RecycleFolders := FResult.RecycleFolders + [FolderState];
+      end
+      else if (FResult.Status = 0) and not FResult.Aborted then
+      begin
+        Drive := ExtractFileDrive(Path);
+        if Drive <> '' then
+          ReadSpace(IncludeTrailingPathDelimiter(Drive));
+      end;
+    except
+      on E: Exception do
+        FResult.ErrorText := E.Message;
+    end;
+  finally
+    TInterlocked.Exchange(FFinished, 1);
+  end;
+end;
+
+function TFileRemoval.TryGetResult(out Removal: TFileRemovalResult): Boolean;
+begin
+  Result := TInterlocked.CompareExchange(FFinished, 0, 0) <> 0;
+  if Result then
+    Removal := FResult;
+end;
+
+function StartFileRemoval(const Path: string; Recycle: Boolean;
+  const Drives: TArray<string> = nil; const RecyclePaths: TArray<string> = nil): IFileRemoval;
+var
+  Removal: IFileRemoval;
+  TargetPath: string;
+  LocalDrives, LocalRecyclePaths: TArray<string>;
+begin
+  Removal := TFileRemoval.Create;
+  TargetPath := Path;
+  LocalDrives := Drives;
+  LocalRecyclePaths := RecyclePaths;
+  TThread.CreateAnonymousThread(
+    procedure
+    begin
+      Removal.Execute(TargetPath, Recycle, LocalDrives, LocalRecyclePaths);
+    end).Start;
+  Result := Removal;
+end;
+
+function TFormMain.TrackedRecycleFolders: TArray<string>;
+var
+  Root, Bin, Child: TDiskNode;
+  RootPath, BinPath, Drive: string;
+begin
+  Result := nil;
+  if FRoot = nil then
     Exit;
+  for Root in FRoot.Children do
+  begin
+    RootPath := ExcludeTrailingPathDelimiter(Root.Path);
+    Drive := ExtractFileDrive(RootPath);
+    if Length(Drive) <> 2 then
+      Continue;
+    BinPath := Drive + '\$Recycle.Bin';
+    if RootPath.StartsWith(IncludeTrailingPathDelimiter(BinPath), True) then
+    begin
+      if Root.IsFolder then
+        Result := Result + [Root.Path];
+      Continue;
+    end;
+    Bin := FindPath(Root, BinPath);
+    if Bin = nil then
+      Continue;
+    Result := Result + [Bin.Path];
+    // Shell-managed entries are directly below the per-user folders.
+    // Compare those listings without walking the contents of recycled folders.
+    for Child in Bin.Children do
+      if Child.IsFolder then
+        Result := Result + [Child.Path];
+  end;
+end;
+
+procedure TFormMain.EmptyRecycleBin;
+var
+  Title: string;
+begin
+  if FFileRemoval <> nil then
+    Exit;
+  Title := Translate('Empty Recycle Bin');
+  if ShowScannerDialog(Self, Title, Translate('Permanently empty the Recycle Bin?'), sdkConfirmation) <> mrYes then
+    Exit;
+  if (FWorker <> nil) or (FDropFolderLookup <> nil) then
+    CancelScan;
+  FRemovalQuestion := Title;
+  FFileRemoval := StartFileRemoval('', False, FDrives, TrackedRecycleFolders);
+  TimerPoll.Enabled := True;
+end;
+
+procedure TFormMain.RemoveNode(Node: TDiskNode; Recycle: Boolean);
+var
+  Path, Question: string;
+begin
+  if (FFileRemoval <> nil) or (Node = nil) or (Node.Path = '') or Node.IsVolume then
+    Exit;
+  Path := Node.Path;
   if Recycle then
     Question := Translate('Move to the Recycle Bin?')
   else
     Question := Translate('Permanently remove?');
-  if ShowScannerDialog(Self, Translate('Confirm action'), Question + sLineBreak + Node.Path, sdkConfirmation) <> mrYes then
+  if ShowScannerDialog(Self, Translate('Confirm action'), Question + sLineBreak + Path, sdkConfirmation) <> mrYes then
     Exit;
-  ParentPath := ExtractFileDir(Node.Path);
-  FromPath := Node.Path + #0 + #0;
-  FillChar(Operation, SizeOf(Operation), 0);
-  Operation.Wnd := FormToHWND(Self);
-  Operation.wFunc := FO_DELETE;
-  Operation.pFrom := PChar(FromPath);
-  Operation.fFlags := FOF_NOCONFIRMATION or FOF_NOERRORUI;
-  if Recycle then
-    Operation.fFlags := Operation.fFlags or FOF_ALLOWUNDO;
-  Status := SHFileOperation(Operation);
-  if Operation.fAnyOperationsAborted or (Status = ERROR_CANCELLED) or (Status = $75) then
+  if (FWorker <> nil) or (FDropFolderLookup <> nil) then
+    CancelScan;
+  FRemovalQuestion := Question;
+  FFileRemoval := StartFileRemoval(Path, Recycle);
+  TimerPoll.Enabled := True;
+end;
+
+procedure TFormMain.PollFileRemoval;
+var
+  Removal: TFileRemovalResult;
+  Question, Details: string;
+begin
+  if (FFileRemoval = nil) or not FFileRemoval.TryGetResult(Removal) then
     Exit;
-  if Status = 0 then
-    Rescan(FindPath(FRoot, ParentPath))
-  else
+  FFileRemoval := nil;
+  Question := FRemovalQuestion;
+  FRemovalQuestion := '';
+  if Removal.Path = '' then
   begin
-    case Status of
+    ApplyFileRemoval(Removal);
+    if Failed(Removal.Status) and (Removal.Status <> HRESULT($800704C7)) and (Removal.Status <> E_ABORT) then
+      FileActionError(Question, '', SysErrorMessage(Removal.Status and $FFFF) +
+        ' (0x' + IntToHex(Cardinal(Removal.Status), 8) + ')')
+    else if Removal.ErrorText <> '' then
+      FileActionError(Question, '', Removal.ErrorText);
+    Exit;
+  end;
+  if Removal.Aborted or (Removal.Status = ERROR_CANCELLED) or (Removal.Status = $75) then
+    Exit;
+  if (Removal.Status = 0) and (Removal.ErrorText = '') then
+  begin
+    ApplyFileRemoval(Removal);
+    Exit;
+  end;
+  Details := Removal.ErrorText;
+  if Details = '' then
+  begin
+    case Removal.Status of
       $71:
         Details := Translate('Source and destination are the same.');
       $74:
@@ -1033,9 +1307,156 @@ begin
       $79:
         Details := Translate('The path is too long for this operation.');
     else
-      Details := SysErrorMessage(Status);
+      Details := SysErrorMessage(Removal.Status);
     end;
-    FileActionError(Question, Node.Path, Details + ' (' + IntToStr(Status) + ')');
+    Details := Details + ' (' + IntToStr(Removal.Status) + ')';
+  end;
+  FileActionError(Question, Removal.Path, Details);
+end;
+
+procedure FreeRemovedTrees(Nodes: TObjectList<TDiskNode>);
+begin
+  if Nodes.Count = 0 then
+    Nodes.Free
+  else
+    TThread.CreateAnonymousThread(
+      procedure
+      begin
+        Nodes.Free;
+      end).Start;
+end;
+
+procedure TFormMain.ApplyFileRemoval(const Removal: TFileRemovalResult);
+var
+  Target, Child, Parent, Volume: TDiskNode;
+  DriveButton: TFrameDriveButton;
+  OldViewData: TDiskViewModel;
+  Removed, Parents: TDictionary<TDiskNode, Byte>;
+  Detached: TObjectList<TDiskNode>;
+  Folder: TRecycleFolderState;
+  Space: TVolumeSpace;
+  Index, NameIndex: Integer;
+  TargetPath: string;
+
+  function WillRemove(Node: TDiskNode): Boolean;
+  begin
+    while (Node <> nil) and not Removed.ContainsKey(Node) do
+      Node := Node.Parent;
+    Result := Node <> nil;
+  end;
+
+  procedure RecalculateAncestors(Node: TDiskNode);
+  begin
+    while Node <> nil do
+    begin
+      Node.Recalculate;
+      if Node.UsedArea <> nil then
+        Node.UsedArea.Files := Node.Files;
+      Node := Node.Parent;
+    end;
+  end;
+
+begin
+  Removed := TDictionary<TDiskNode, Byte>.Create;
+  Parents := TDictionary<TDiskNode, Byte>.Create;
+  Detached := TObjectList<TDiskNode>.Create(True);
+  try
+    if Removal.Path <> '' then
+    begin
+      Target := FindPath(FRoot, Removal.Path, True);
+      if (Target <> nil) and (Target.Parent <> nil) then
+        Removed.Add(Target, 0);
+    end;
+    for Folder in Removal.RecycleFolders do
+    begin
+      Target := FindPath(FRoot, Folder.Path);
+      if (Target = nil) or not Target.IsFolder or WillRemove(Target) then
+        Continue;
+      if Folder.Missing then
+      begin
+        if Target.Parent <> nil then
+          Removed.Add(Target, 0);
+      end
+      else
+        for Child in Target.Children do
+          if not TArray.BinarySearch<string>(Folder.Names, Child.Name, NameIndex, TStringComparer.Ordinal) then
+            Removed.AddOrSetValue(Child, 0);
+    end;
+    if (Removed.Count = 0) and (Length(Removal.Spaces) = 0) then
+      Exit;
+
+    for Target in Removed.Keys do
+    begin
+      if not WillRemove(Target.Parent) then
+        Parents.AddOrSetValue(Target.Parent, 0);
+      if FWorker <> nil then
+      begin
+        TargetPath := Target.Path;
+        if SameText(FPendingPath, TargetPath) or
+          FPendingPath.StartsWith(IncludeTrailingPathDelimiter(TargetPath), True) then
+          CancelScan;
+      end;
+    end;
+
+    FChartView.Reset;
+    FHover := nil;
+    FHoverKind := chkNone;
+    FContext := nil;
+    if (FSelected is TSmallFileGroup) or (FSelected is TUnscannedSpace) or WillRemove(FSelected) then
+      FSelected := nil;
+    FViewNodes := nil;
+    OldViewData := FViewData;
+    FViewData := TDiskViewModel.Create;
+    try
+      if WillRemove(FFocus) then
+      begin
+        repeat
+          FFocus := FFocus.Parent;
+        until not WillRemove(FFocus);
+        FVolumeOverview := (FFocus <> nil) and FFocus.IsVolume and (FFocus.Capacity > 0);
+      end;
+      for Index := FHistory.Count - 1 downto 0 do
+        if WillRemove(FHistory[Index].Node) then
+          FHistory.Delete(Index);
+
+      for Parent in Parents.Keys do
+        for Index := Parent.Children.Count - 1 downto 0 do
+          if Removed.ContainsKey(Parent.Children[Index]) then
+          begin
+            Child := Parent.Children.ExtractAt(Index);
+            Detached.Add(Child);
+            Child.Parent := nil;
+          end;
+      for Parent in Parents.Keys do
+        RecalculateAncestors(Parent);
+
+      for Space in Removal.Spaces do
+      begin
+        DriveButton := FindDriveButton(Space.Path);
+        if DriveButton <> nil then
+          DriveButton.SetUsage(Space.Capacity, Space.FreeSpace);
+        Volume := FindPath(FRoot, Space.Path);
+        if (Volume <> nil) and Volume.IsVolume then
+        begin
+          Volume.ApplyVolumeSpace(Space.Capacity, Space.FreeSpace);
+          RecalculateAncestors(Volume.Parent);
+        end;
+      end;
+      // The old rows can still refer to synthetic nodes or detached subtrees.
+      try
+        UpdateButtons(True);
+      except
+        ClearFolderRows;
+        raise;
+      end;
+    finally
+      OldViewData.Free;
+    end;
+    PaintBoxChart.Repaint;
+  finally
+    Parents.Free;
+    Removed.Free;
+    FreeRemovedTrees(Detached);
   end;
 end;
 
@@ -1078,35 +1499,98 @@ begin
   end;
 end;
 
-function DroppedFolder(const Data: TDragObject): string;
+procedure TDropFolderLookup.Resolve(const Paths: TArray<string>);
 var
-  P: string;
+  Path: string;
 begin
-  // shortcut: only the first dropped folder is scanned, files are ignored.
-  for P in Data.Files do
-    if TDirectory.Exists(P) then
-      Exit(P);
-  Result := '';
+  try
+    for Path in Paths do
+    begin
+      if TInterlocked.CompareExchange(FCanceled, 0, 0) <> 0 then
+        Exit;
+      if (Path <> '') and TDirectory.Exists(LongPath(Path)) then
+      begin
+        FFolder := Path;
+        Exit;
+      end;
+    end;
+  finally
+    TInterlocked.Exchange(FFinished, 1);
+  end;
 end;
 
-// The form, not the control under the cursor, accepts folders dropped from Explorer.
-procedure TFormMain.DragOver(const Data: TDragObject; const Point: TPointF; var Operation: TDragOperation);
+procedure TDropFolderLookup.Cancel;
 begin
-  inherited;
-  if DroppedFolder(Data) <> '' then
-    Operation := TDragOperation.Copy;
+  TInterlocked.Exchange(FCanceled, 1);
 end;
 
-procedure TFormMain.DragDrop(const Data: TDragObject; const Point: TPointF);
+function TDropFolderLookup.TryGetFolder(out Folder: string): Boolean;
+begin
+  Result := TInterlocked.CompareExchange(FFinished, 0, 0) <> 0;
+  if Result then
+    Folder := FFolder;
+end;
+
+function StartDropFolderLookup(const Paths: TArray<string>): IDropFolderLookup;
+var
+  Lookup: IDropFolderLookup;
+  DroppedPaths: TArray<string>;
+begin
+  Lookup := TDropFolderLookup.Create;
+  DroppedPaths := Copy(Paths);
+  // The lookup owns its input and may finish after the form has closed.
+  TThread.CreateAnonymousThread(
+    procedure
+    begin
+      Lookup.Resolve(DroppedPaths);
+    end).Start;
+  Result := Lookup;
+end;
+
+procedure TFormMain.CancelDropFolderLookup;
+begin
+  if FDropFolderLookup = nil then
+    Exit;
+  FDropFolderLookup.Cancel;
+  FDropFolderLookup := nil;
+end;
+
+procedure TFormMain.PollDropFolderLookup;
 var
   Folder: string;
 begin
-  inherited;
-  Folder := DroppedFolder(Data);
-  if Folder = '' then
+  if (FDropFolderLookup = nil) or not FDropFolderLookup.TryGetFolder(Folder) then
     Exit;
-  FStartFolder := Folder;
-  StartScan([Folder], Folder);
+  FDropFolderLookup := nil;
+  if Folder <> '' then
+  begin
+    FStartFolder := Folder;
+    StartScan([Folder], Folder);
+  end;
+end;
+
+procedure TFormMain.DragOver(const Data: TDragObject; const Point: TPointF; var Operation: TDragOperation);
+begin
+  // Explorer supplies files and folders through the same list. Do not query
+  // the filesystem during DragOver, which runs repeatedly on the UI thread.
+  if Length(Data.Files) > 0 then
+    Operation := TDragOperation.Copy
+  else
+    inherited;
+end;
+
+procedure TFormMain.DragDrop(const Data: TDragObject; const Point: TPointF);
+begin
+  if Length(Data.Files) = 0 then
+  begin
+    inherited;
+    Exit;
+  end;
+  if FClosing then
+    Exit;
+  CancelDropFolderLookup;
+  FDropFolderLookup := StartDropFolderLookup(Data.Files);
+  TimerPoll.Enabled := True;
 end;
 
 procedure TFormMain.SaveLog;
@@ -1351,12 +1835,13 @@ begin
   PaintBoxChart.Repaint;
 end;
 
-procedure TFormMain.UpdateDashboard;
+procedure TFormMain.UpdateDashboard(AfterRemoval: Boolean);
 var
   N: TDiskNode;
   Capacity, FreeBytes: UInt64;
   AvailableBytes, TotalBytes, VolumeFreeBytes: Int64;
   VolumePath: string;
+  DriveButton: TFrameDriveButton;
 begin
   if FClosing then
     Exit;
@@ -1401,7 +1886,16 @@ begin
   if (Capacity = 0) and (FFocus <> nil) then
   begin
     VolumePath := IncludeTrailingPathDelimiter(ExtractFileDrive(FFocus.Path));
-    if (Length(VolumePath) = 3) and (GetDriveType(PChar(VolumePath)) = DRIVE_FIXED) then
+    if AfterRemoval then
+    begin
+      DriveButton := FindDriveButton(VolumePath);
+      if DriveButton <> nil then
+      begin
+        Capacity := DriveButton.TotalBytes;
+        FreeBytes := DriveButton.FreeBytes;
+      end;
+    end
+    else if (Length(VolumePath) = 3) and (GetDriveType(PChar(VolumePath)) = DRIVE_FIXED) then
       if GetDiskFreeSpaceEx(PChar(VolumePath), AvailableBytes, TotalBytes, @VolumeFreeBytes) then
       begin
         Capacity := TotalBytes;
@@ -1428,7 +1922,7 @@ begin
   if FFocus = nil then
     LabelStatus.Text := Translate('Select a drive or folder');
   FViewNodes := FViewData.GetChildren(FFocus, True);
-  BuildFolderRows;
+  BuildFolderRows(AfterRemoval);
   ShowNode(nil);
   FormMainResize(nil);
 end;
@@ -1441,54 +1935,79 @@ begin
     SetCaptured(nil);
 end;
 
-procedure TFormMain.ClearFolderRows;
+procedure TFormMain.ReleaseFolderRow(Item: TFmxObject);
 var
-  Item: TFmxObject;
   Row: TFrameFolderItem;
 begin
   // FMX calls Click after OnDblClick and then continues MouseDown.
   // Detach rows now, but destroy them after the current event dispatch.
-  ReleaseChildCapture(VertScrollBoxFolders.Content);
-  while VertScrollBoxFolders.Content.ChildrenCount > 0 do
+  if Item is TFrameFolderItem then
   begin
-    Item := VertScrollBoxFolders.Content.Children[0];
-    if Item is TFrameFolderItem then
-    begin
-      Row := TFrameFolderItem(Item);
-      Row.SpeedButtonFolderItem.OnClick := nil;
-      Row.SpeedButtonFolderItem.OnDblClick := nil;
-      Row.SpeedButtonFolderItem.OnMouseDown := nil;
-      Row.SpeedButtonFolderItem.TagObject := nil;
-    end;
-    Item.Release;
+    Row := TFrameFolderItem(Item);
+    Row.SpeedButtonFolderItem.OnClick := nil;
+    Row.SpeedButtonFolderItem.OnDblClick := nil;
+    Row.SpeedButtonFolderItem.OnMouseDown := nil;
+    Row.SpeedButtonFolderItem.TagObject := nil;
   end;
+  Item.Release;
 end;
 
-procedure TFormMain.BuildFolderRows;
+procedure TFormMain.ClearFolderRows;
+begin
+  ReleaseChildCapture(VertScrollBoxFolders.Content);
+  while VertScrollBoxFolders.Content.ChildrenCount > 0 do
+    ReleaseFolderRow(VertScrollBoxFolders.Content.Children[0]);
+end;
+
+procedure TFormMain.BuildFolderRows(ReuseRows: Boolean);
 var
   N: TDiskNode;
   Row: TFrameFolderItem;
+  Item: TFmxObject;
+  ExistingRows: TDictionary<TDiskNode, TFrameFolderItem>;
   Index: Integer;
 begin
+  ExistingRows := nil;
   VertScrollBoxFolders.BeginUpdate;
   try
-    ClearFolderRows;
+    if ReuseRows then
+    begin
+      ExistingRows := TDictionary<TDiskNode, TFrameFolderItem>.Create;
+      for Item in VertScrollBoxFolders.Content.Children do
+        if Item is TFrameFolderItem then
+          ExistingRows.Add(TFrameFolderItem(Item).Node, TFrameFolderItem(Item));
+    end
+    else
+      ClearFolderRows;
     Index := 0;
     if (FFocus <> nil) and (FWorker = nil) and (FFocus.Children <> nil) then
       for N in FViewNodes do
       begin
         if N.Hidden then
           Continue;
-        Row := TFrameFolderItem.Create(Self);
-        Row.Name := '';
-        Row.Parent := VertScrollBoxFolders;
+        if (ExistingRows <> nil) and ExistingRows.TryGetValue(N, Row) then
+          ExistingRows.Remove(N)
+        else
+        begin
+          Row := TFrameFolderItem.Create(Self);
+          Row.Name := '';
+          Row.Parent := VertScrollBoxFolders;
+          Row.SpeedButtonFolderItem.OnClick := SpeedButtonFolderItemClick;
+          Row.SpeedButtonFolderItem.OnDblClick := SpeedButtonFolderItemDblClick;
+          Row.SpeedButtonFolderItem.OnMouseDown := SpeedButtonFolderItemMouseDown;
+          if ReuseRows then
+            ApplyThemeTo(Row);
+        end;
         Row.Position.Y := Index * 62;
         Row.BindNode(N, ViewFraction(N), NodeColor(N));
         Row.SpeedButtonFolderItem.IsPressed := N = FSelected;
-        Row.SpeedButtonFolderItem.OnClick := SpeedButtonFolderItemClick;
-        Row.SpeedButtonFolderItem.OnDblClick := SpeedButtonFolderItemDblClick;
-        Row.SpeedButtonFolderItem.OnMouseDown := SpeedButtonFolderItemMouseDown;
         Inc(Index);
+      end;
+    if ExistingRows <> nil then
+      for Row in ExistingRows.Values do
+      begin
+        ReleaseChildCapture(Row);
+        ReleaseFolderRow(Row);
       end;
     LabelEmpty.Visible := Index = 0;
     LabelEmpty.Text := Translate('Folder is empty');
@@ -1496,8 +2015,10 @@ begin
       LabelEmpty.Text := Translate('Scanning…')
     else if FFocus = nil then
       LabelEmpty.Text := Translate('Select a drive or folder');
-    ApplyThemeTo(VertScrollBoxFolders.Content);
+    if not ReuseRows then
+      ApplyThemeTo(VertScrollBoxFolders.Content);
   finally
+    ExistingRows.Free;
     VertScrollBoxFolders.EndUpdate;
   end;
 end;
@@ -1578,7 +2099,7 @@ begin
   MenuItemZoom.Enabled := Node.IsFolder and (Node <> FFocus);
   MenuItemRescan.Enabled := Node.IsFolder;
   MenuItemOpen.Enabled := Node.Path <> '';
-  MenuItemRecycle.Enabled := (Node.Path <> '') and not Node.IsVolume;
+  MenuItemRecycle.Enabled := (FFileRemoval = nil) and (Node.Path <> '') and not Node.IsVolume;
   MenuItemRemove.Enabled := MenuItemRecycle.Enabled;
   PopupMenuNode.Popup(ScreenPoint.X, ScreenPoint.Y);
 end;
@@ -1774,6 +2295,7 @@ begin
   FHoverKind := chkNone;
   BuildDriveButtons;
   BuildChartViewButtons;
+  FChartView.Reset;
   ApplyTheme(FDarkTheme);
   UpdateButtons;
 end;

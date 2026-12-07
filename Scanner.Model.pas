@@ -23,7 +23,7 @@ type
   public
     Name: string;
     Children: TObjectList<TDiskNode>;
-    Size, LogicalSize, Files, Capacity, FreeSpace: UInt64;
+    Size, LogicalSize, Files, Folders, Capacity, FreeSpace: UInt64;
     IsVolume, IsFree, IsUsed, Hidden, Unreadable: Boolean;
     UsedArea, FreeArea: TDiskNode;
     property Path: string read GetPath;
@@ -38,7 +38,7 @@ type
   end;
 
   TNodeValues = record
-    Size, LogicalSize, Files, Capacity, FreeSpace: UInt64;
+    Size, LogicalSize, Files, Folders, Capacity, FreeSpace: UInt64;
     Unreadable: Boolean;
     procedure Apply(Node: TDiskNode);
     function Matches(Node: TDiskNode): Boolean;
@@ -231,6 +231,7 @@ begin
   Size := 0;
   LogicalSize := 0;
   Files := 0;
+  Folders := 0;
   if not IsVolume then
   begin
     Capacity := 0;
@@ -243,6 +244,8 @@ begin
     Inc(Size, C.Size);
     Inc(LogicalSize, C.LogicalSize);
     Inc(Files, C.Files);
+    if C.IsFolder then
+      Inc(Folders, 1 + C.Folders);
     if not IsVolume then
     begin
       Inc(Capacity, C.Capacity);
@@ -542,6 +545,7 @@ begin
   Node.Size := Size;
   Node.LogicalSize := LogicalSize;
   Node.Files := Files;
+  Node.Folders := Folders;
   Node.Capacity := Capacity;
   Node.FreeSpace := FreeSpace;
   Node.Unreadable := Unreadable;
@@ -553,7 +557,7 @@ end;
 function TNodeValues.Matches(Node: TDiskNode): Boolean;
 begin
   Result := (Size = Node.Size) and (LogicalSize = Node.LogicalSize) and
-    (Files = Node.Files) and (Capacity = Node.Capacity) and
+    (Files = Node.Files) and (Folders = Node.Folders) and (Capacity = Node.Capacity) and
     (FreeSpace = Node.FreeSpace) and (Unreadable = Node.Unreadable) and not Node.Hidden;
 end;
 
@@ -907,6 +911,8 @@ begin
           Inc(Result.Size, ChildValues.Size);
           Inc(Result.LogicalSize, ChildValues.LogicalSize);
           Inc(Result.Files, ChildValues.Files);
+          if IsFolder then
+            Inc(Result.Folders, 1 + ChildValues.Folders);
         until not FindNextFile(Search, Data);
         // One lock per folder: several threads may report to the same owner.
         FOwner.FLock.Enter;
@@ -938,6 +944,7 @@ begin
         Inc(Result.Size, ChildValues.Size);
         Inc(Result.LogicalSize, ChildValues.LogicalSize);
         Inc(Result.Files, ChildValues.Files);
+        Inc(Result.Folders, 1 + ChildValues.Folders);
       end;
     List.Sort(TComparer<TDiskNode>.Construct(
       function(const L, R: TDiskNode): Integer
@@ -1101,6 +1108,7 @@ begin
       try
         Inc(FRoot.Size, GroupRoot.Size);
         Inc(FRoot.Files, GroupRoot.Files);
+        Inc(FRoot.Folders, GroupRoot.Folders);
         Inc(FRoot.LogicalSize, GroupRoot.LogicalSize);
         Inc(FRoot.Capacity, GroupRoot.Capacity);
         Inc(FRoot.FreeSpace, GroupRoot.FreeSpace);
@@ -1180,6 +1188,7 @@ begin
         Values := ScanVolume(N, Existing);
         Inc(FRoot.Size, Values.Size);
         Inc(FRoot.Files, Values.Files);
+        Inc(FRoot.Folders, 1 + Values.Folders);
         Inc(FRoot.LogicalSize, Values.LogicalSize);
         Inc(FRoot.Capacity, Values.Capacity);
         Inc(FRoot.FreeSpace, Values.FreeSpace);

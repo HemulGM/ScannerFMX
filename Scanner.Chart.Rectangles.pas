@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.Types, System.UITypes, System.Math,
+  System.SysUtils, System.Types, System.UITypes, System.Math, System.Messaging,
   System.Generics.Collections, FMX.Types, FMX.Graphics, Scanner.Model,
   Scanner.ViewModel, Scanner.Chart;
 
@@ -16,10 +16,29 @@ type
   end;
 
   TRectangleChartView = class abstract(TDiskChartView)
+  private type
+    TTileLink = record
+      TileIndex, Next: Integer;
+    end;
   private
     FPaintedFocus: TDiskNode;
-    FPaintedBounds, FHeaderBounds: TRectF;
+    FPaintedBounds, FHeaderBounds, FBodyBounds: TRectF;
+    FColumns, FRows: Integer;
+    FCellScaleX, FCellScaleY: Single;
+    FBuckets: TArray<Integer>;
+    FTileLinks: TList<TTileLink>;
+    FTileByNode: TDictionary<TDiskNode, Integer>;
+    FBitmap: TBitmap;
+    FBitmapTheme: TChartTheme;
+    FBitmapValid: Boolean;
+    FContextLostSubscription: Integer;
+    procedure BuildTileIndex;
+    function CellX(X: Single): Integer;
+    function CellY(Y: Single): Integer;
+    procedure ContextLost(const Sender: TObject; const Message: TMessage);
     procedure PaintTile(Canvas: TCanvas; const Tile: TRectangleChartTile; Outline: Boolean = False);
+    procedure PaintBase(Canvas: TCanvas);
+    function PrepareBitmap(Scale: Single): Boolean;
     function GetTiles: TArray<TRectangleChartTile>;
   protected
     FTiles: TList<TRectangleChartTile>;
@@ -37,14 +56,25 @@ type
 
 implementation
 
+uses
+  System.Math.Vectors, FMX.Types3D;
+
 constructor TRectangleChartView.Create;
 begin
   inherited;
   FTiles := TList<TRectangleChartTile>.Create;
+  FTileLinks := TList<TTileLink>.Create;
+  FTileByNode := TDictionary<TDiskNode, Integer>.Create;
+  FBitmap := TBitmap.Create;
+  FContextLostSubscription := TMessageManager.DefaultManager.SubscribeToMessage(TContextLostMessage, ContextLost);
 end;
 
 destructor TRectangleChartView.Destroy;
 begin
+  TMessageManager.DefaultManager.Unsubscribe(TContextLostMessage, FContextLostSubscription);
+  FBitmap.Free;
+  FTileByNode.Free;
+  FTileLinks.Free;
   FTiles.Free;
   inherited;
 end;
@@ -52,8 +82,60 @@ end;
 procedure TRectangleChartView.Reset;
 begin
   FTiles.Clear;
+  FTileLinks.Clear;
+  FTileByNode.Clear;
+  FBuckets := nil;
+  FBitmapValid := False;
   FPaintedFocus := nil;
   FHeaderBounds := TRectF.Empty;
+  FBodyBounds := TRectF.Empty;
+end;
+
+procedure TRectangleChartView.ContextLost(const Sender: TObject; const Message: TMessage);
+begin
+  FBitmapValid := False;
+end;
+
+function TRectangleChartView.CellX(X: Single): Integer;
+begin
+  Result := EnsureRange(Trunc((X - FBodyBounds.Left) * FCellScaleX), 0, FColumns - 1);
+end;
+
+function TRectangleChartView.CellY(Y: Single): Integer;
+begin
+  Result := EnsureRange(Trunc((Y - FBodyBounds.Top) * FCellScaleY), 0, FRows - 1);
+end;
+
+procedure TRectangleChartView.BuildTileIndex;
+const
+  CellSize = 32;
+  MaxCells = 64;
+var
+  Tile: TRectangleChartTile;
+  Link: TTileLink;
+  Index, X, Y, Bucket, LeftCell, RightCell: Integer;
+begin
+  FColumns := EnsureRange(Ceil(FBodyBounds.Width / CellSize), 1, MaxCells);
+  FRows := EnsureRange(Ceil(FBodyBounds.Height / CellSize), 1, MaxCells);
+  FCellScaleX := FColumns / FBodyBounds.Width;
+  FCellScaleY := FRows / FBodyBounds.Height;
+  SetLength(FBuckets, FColumns * FRows);
+  for Index := 0 to FTiles.Count - 1 do
+  begin
+    Tile := FTiles[Index];
+    FTileByNode.AddOrSetValue(Tile.Node, Index);
+    Link.TileIndex := Index;
+    LeftCell := CellX(Tile.Bounds.Left);
+    RightCell := CellX(Tile.Bounds.Right);
+    for Y := CellY(Tile.Bounds.Top) to CellY(Tile.Bounds.Bottom) do
+      for X := LeftCell to RightCell do
+      begin
+        // Prepend in paint order so descendants and later siblings win ties.
+        Bucket := Y * FColumns + X;
+        Link.Next := FBuckets[Bucket];
+        FBuckets[Bucket] := FTileLinks.Add(Link) + 1;
+      end;
+  end;
 end;
 
 function TRectangleChartView.GetTiles: TArray<TRectangleChartTile>;
@@ -152,26 +234,12 @@ begin
   end;
 end;
 
-procedure TRectangleChartView.DoPaint(Canvas: TCanvas; const Bounds: TRectF);
+procedure TRectangleChartView.PaintBase(Canvas: TCanvas);
 var
-  Body, TextBounds: TRectF;
+  TextBounds: TRectF;
   Title: string;
   Tile: TRectangleChartTile;
 begin
-  if (Bounds.Width < 30) or (Bounds.Height < 50) then
-  begin
-    Reset;
-    Exit;
-  end;
-  if (FPaintedFocus <> FContext.Focus) or (FPaintedBounds <> Bounds) then
-  begin
-    Reset;
-    FPaintedFocus := FContext.Focus;
-    FPaintedBounds := Bounds;
-    FHeaderBounds := RectF(Bounds.Left + 4, Bounds.Top + 2, Bounds.Right - 4, Bounds.Top + 38);
-    Body := RectF(Bounds.Left + 4, FHeaderBounds.Bottom + 3, Bounds.Right - 4, Bounds.Bottom - 4);
-    LayoutContent(Body);
-  end;
   Title := DiskNodeTitle(FContext.Focus);
   if FContext.Focus.ParentFolder <> nil then
     Title := Translate('Parent folder') + ' · ' + Title;
@@ -182,8 +250,6 @@ begin
   TextBounds := FHeaderBounds;
   TextBounds.Inflate(-5, 0);
   Canvas.FillText(TextBounds, Title, False, 1, [], TTextAlign.Leading, TTextAlign.Center);
-  Body := RectF(Bounds.Left + 4, FHeaderBounds.Bottom + 3, Bounds.Right - 4, Bounds.Bottom - 4);
-  // Hover/selection paints reuse geometry; colors still follow the current theme.
   for var i := 0 to FTiles.Count - 1 do
   begin
     Tile := FTiles[i];
@@ -196,19 +262,100 @@ begin
   if FTiles.Count = 0 then
   begin
     Canvas.Fill.Color := FContext.Theme.Muted;
-    Canvas.FillText(Body, Translate('Folder is empty'), False, 1, [], TTextAlign.Center, TTextAlign.Center);
+    Canvas.FillText(FBodyBounds, Translate('Folder is empty'), False, 1, [], TTextAlign.Center, TTextAlign.Center);
   end;
-  for Tile in FTiles do
-    if (Tile.Node = FContext.Selected) or (Tile.Node = FContext.Hover) then
-      PaintTile(Canvas, Tile, True);
+end;
+
+function TRectangleChartView.PrepareBitmap(Scale: Single): Boolean;
+var
+  BitmapCanvas: TCanvas;
+  Width, Height, MaxSize: Integer;
+begin
+  if FBitmapValid and (FBitmap.BitmapScale = Scale) and
+    CompareMem(@FBitmapTheme, @FContext.Theme, SizeOf(TChartTheme)) then
+    Exit(True);
+
+  FBitmapValid := False;
+  Width := Ceil(FPaintedBounds.Width * Scale);
+  Height := Ceil(FPaintedBounds.Height * Scale);
+  MaxSize := FBitmap.CanvasClass.GetAttribute(TCanvasAttribute.MaxBitmapSize);
+  if (Width <= 0) or (Height <= 0) or (Width > MaxSize) or (Height > MaxSize) then
+    Exit(False);
+  if FBitmap.BitmapScale <> Scale then
+  begin
+    // Bitmap canvases retain the scale at which they were created.
+    FBitmap.SetSize(0, 0);
+    FBitmap.BitmapScale := Scale;
+  end;
+  FBitmap.SetSize(Width, Height);
+  BitmapCanvas := FBitmap.Canvas;
+  if not BitmapCanvas.BeginScene then
+    Exit(False);
+  try
+    BitmapCanvas.Clear(FContext.Theme.Background);
+    BitmapCanvas.SetMatrix(TMatrix.CreateTranslation(-FPaintedBounds.Left, -FPaintedBounds.Top));
+    PaintBase(BitmapCanvas);
+    FBitmapTheme := FContext.Theme;
+    FBitmapValid := True;
+  finally
+    BitmapCanvas.EndScene;
+  end;
+  Result := FBitmapValid;
+end;
+
+procedure TRectangleChartView.DoPaint(Canvas: TCanvas; const Bounds: TRectF);
+var
+  Selected, Hover: Integer;
+  Scale: Single;
+begin
+  if (Bounds.Width < 30) or (Bounds.Height < 50) then
+  begin
+    Reset;
+    Exit;
+  end;
+  if (FPaintedFocus <> FContext.Focus) or (FPaintedBounds <> Bounds) then
+  begin
+    Reset;
+    FPaintedFocus := FContext.Focus;
+    FPaintedBounds := Bounds;
+    FHeaderBounds := RectF(Bounds.Left + 4, Bounds.Top + 2, Bounds.Right - 4, Bounds.Top + 38);
+    FBodyBounds := RectF(Bounds.Left + 4, FHeaderBounds.Bottom + 3, Bounds.Right - 4, Bounds.Bottom - 4);
+    LayoutContent(FBodyBounds);
+    BuildTileIndex;
+  end;
+  Scale := Canvas.Scale;
+  if PrepareBitmap(Scale) then
+    Canvas.DrawBitmap(FBitmap, RectF(0, 0, Bounds.Width * Scale, Bounds.Height * Scale), Bounds, 1, False)
+  else
+    PaintBase(Canvas);
+
+  if not FTileByNode.TryGetValue(FContext.Selected, Selected) then
+    Selected := -1;
+  if not FTileByNode.TryGetValue(FContext.Hover, Hover) then
+    Hover := -1;
+  if Selected > Hover then
+  begin
+    var Swap := Selected;
+    Selected := Hover;
+    Hover := Swap;
+  end;
+  if (Selected >= 0) and (Selected <> Hover) then
+    PaintTile(Canvas, FTiles[Selected], True);
+  if Hover >= 0 then
+    PaintTile(Canvas, FTiles[Hover], True);
 end;
 
 function TRectangleChartView.HitTest(const Bounds: TRectF; const Context: TChartContext; X, Y: Single): TChartHit;
+var
+  Point: TPointF;
+  LinkIndex: Integer;
+  Link: TTileLink;
 begin
   Result := Default(TChartHit);
   if Context.Busy or (Context.Focus = nil) or (FPaintedFocus <> Context.Focus) or (FPaintedBounds <> Bounds) then
     Exit;
-  if FHeaderBounds.Contains(PointF(X, Y)) then
+  Point := PointF(X, Y);
+  if FHeaderBounds.Contains(Point) then
   begin
     Result.Node := Context.Focus;
     if Context.Focus.ParentFolder <> nil then
@@ -217,13 +364,20 @@ begin
       Result.Kind := chkNode;
     Exit;
   end;
-  for var i := FTiles.Count - 1 downto 0 do
-    if FTiles[i].Bounds.Contains(PointF(X, Y)) then
+  if (FTiles.Count = 0) or not Bounds.Contains(Point) then
+    Exit;
+  LinkIndex := FBuckets[CellY(Y) * FColumns + CellX(X)];
+  while LinkIndex <> 0 do
+  begin
+    Link := FTileLinks[LinkIndex - 1];
+    if FTiles[Link.TileIndex].Bounds.Contains(Point) then
     begin
       Result.Kind := chkNode;
-      Result.Node := FTiles[i].Node;
+      Result.Node := FTiles[Link.TileIndex].Node;
       Exit;
     end;
+    LinkIndex := Link.Next;
+  end;
 end;
 
 end.

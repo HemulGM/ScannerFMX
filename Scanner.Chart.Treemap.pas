@@ -38,13 +38,10 @@ var
 begin
   if (Bounds.Width <= 0) or (Bounds.Height <= 0) then
     Exit;
+  Tile := Default(TTreemapTile);
   Tile.Node := Node;
   Tile.Bounds := Bounds;
   Tile.Depth := Depth;
-  Tile.Color := ChartNodeColor(FContext.Data, FContext.Focus, Node, Depth, FContext.Theme);
-  if Node.Hidden then
-    Tile.Color := FContext.Theme.Muted;
-  Tile.ContentBounds := TRectF.Empty;
   // Preserve the folder's header as a click target; descendants occupy its body.
   if Node.IsFolder and not Node.Hidden and (Depth < 8) and
     (Bounds.Width >= 56) and (Bounds.Height >= 56) and (Node.Size > 0) then

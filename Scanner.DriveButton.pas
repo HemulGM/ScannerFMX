@@ -19,9 +19,14 @@ type
     RectangleUsageFill: TRectangle;
     LabelUsage: TLabel;
     procedure RectangleUsageTrackResize(Sender: TObject);
+  private
+    FTotalBytes, FFreeBytes: UInt64;
   public
     procedure LoadDrive(const Path: string);
     procedure SetDrive(const Path, Caption: string; TotalBytes, FreeBytes: UInt64);
+    procedure SetUsage(TotalBytes, FreeBytes: UInt64);
+    property TotalBytes: UInt64 read FTotalBytes;
+    property FreeBytes: UInt64 read FFreeBytes;
   end;
 
 implementation
@@ -60,12 +65,18 @@ begin
   SpeedButtonDrive.TagString := Path;
   SpeedButtonDrive.Hint := Path;
   LabelTitle.Text := Caption + ' (' + Copy(Path, 1, 2) + ')';
+  SetUsage(TotalBytes, FreeBytes);
+end;
+
+procedure TFrameDriveButton.SetUsage(TotalBytes, FreeBytes: UInt64);
+begin
+  FTotalBytes := TotalBytes;
+  FFreeBytes := Min(FreeBytes, TotalBytes);
   RectangleUsageFill.TagFloat := 0;
   if TotalBytes > 0 then
   begin
-    FreeBytes := Min(FreeBytes, TotalBytes);
-    RectangleUsageFill.TagFloat := (TotalBytes - FreeBytes) / TotalBytes;
-    LabelUsage.Text := Format(Translate('%s of %s'), [FormatDiskBytes(TotalBytes - FreeBytes), FormatDiskBytes(TotalBytes)]);
+    RectangleUsageFill.TagFloat := (TotalBytes - FFreeBytes) / TotalBytes;
+    LabelUsage.Text := Format(Translate('%s of %s'), [FormatDiskBytes(TotalBytes - FFreeBytes), FormatDiskBytes(TotalBytes)]);
   end
   else
     LabelUsage.Text := Translate('Select to scan');
